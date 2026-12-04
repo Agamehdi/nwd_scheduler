@@ -17,13 +17,11 @@ from __future__ import annotations
 
 import base64
 import gzip
-import getpass
 import html
 import io
 import json
 import math
 import re
-import sqlite3
 import zipfile
 import uuid
 from datetime import date, datetime, timedelta, timezone
@@ -55,9 +53,6 @@ INTERNAL_ROW_KEY = "__Original_Target_ID"
 HIGHLIGHT_COLOR = "#7C3AED"
 SCHEDULE_STATE_DIR = Path.home() / ".nwd_scheduler_state"
 SCHEDULE_SNAPSHOT_PATTERN = re.compile(r"^[a-f0-9]{32}$")
-USAGE_DB_PATH = SCHEDULE_STATE_DIR / "usage.sqlite3"
-HEARTBEAT_SECONDS = 20
-ACTIVE_USER_SECONDS = 65
 
 REQUIRED_COLUMNS = [
     "Target_ID",
@@ -372,256 +367,6 @@ def normalize_dataframe(df: pd.DataFrame) -> pd.DataFrame:
 
 
 
-# -----------------------------------------------------------------------------
-# BP P10 (Primavera hierarchy) -> SOCAR / NWD schedule converter
-# -----------------------------------------------------------------------------
-BP_P10_COLUMNS = {"activity id", "at completion duration", "start", "finish"}
-BP_ROOT_AREA_CODES = {
-    "CA Platform": "CA",
-    "WA Platform": "WA",
-    "EA Platform": "EA",
-    "ACE Platform": "ACE",
-    "DWG Platform": "DWG",
-    "Chirag Platform": "CHI",
-    "West Chirag Platform": "WCH",
-    "Shah Deniz Alpha Platform": "SDA",
-    "Shah Deniz Pre Fasila - 15k MODU": "SDPF",
-    "Istiglal": "IST",
-}
-
-
-def is_bp_p10_sheet(frame: pd.DataFrame) -> bool:
-    """Identify BP's four-column, hierarchy-based Primavera P10 export."""
-    normalized = {str(col).strip().casefold() for col in frame.columns}
-    return BP_P10_COLUMNS.issubset(normalized)
-
-
-def parse_bp_p10_date(raw: object) -> Tuple[pd.Timestamp, bool]:
-    """Read true Excel dates, Excel day serials and strings such as '01-Jan-26 A'."""
-    if raw is None or (not isinstance(raw, str) and pd.isna(raw)):
-        return pd.NaT, False
-    if isinstance(raw, (datetime, date, pd.Timestamp)):
-        return pd.Timestamp(raw).normalize(), False
-    if isinstance(raw, (int, float, np.integer, np.floating)):
-        if not np.isfinite(float(raw)) or not 20000 <= float(raw) <= 90000:
-            return pd.NaT, False
-        return pd.to_datetime(float(raw), unit="D", origin="1899-12-30").normalize(), False
-    value = str(raw).strip().replace("\u00a0", " ")
-    actual = bool(re.search(r"\s+(?:A|Actual)\s*$", value, flags=re.IGNORECASE))
-    value = re.sub(r"\s+(?:A|Actual)\s*$", "", value, flags=re.IGNORECASE).strip()
-    if not value:
-        return pd.NaT, actual
-    if re.fullmatch(r"\d{5}(?:\.\d+)?", value):
-        try:
-            return pd.to_datetime(float(value), unit="D", origin="1899-12-30").normalize(), actual
-        except (ValueError, TypeError, OverflowError):
-            return pd.NaT, actual
-    for fmt in ("%d-%b-%y", "%d-%b-%Y", "%d/%m/%Y", "%d.%m.%Y", "%Y-%m-%d", "%m/%d/%Y"):
-        try:
-            return pd.Timestamp(datetime.strptime(value, fmt)).normalize(), actual
-        except ValueError:
-            continue
-    parsed = pd.to_datetime(value, errors="coerce", dayfirst=True)
-    return (pd.Timestamp(parsed).normalize() if pd.notna(parsed) else pd.NaT), actual
-
-
-def bp_activity_type(activity: str, branch: str) -> str:
-    """Classify only clear task types; never pretend an unknown well is a producer."""
-    description = activity.casefold()
-    if "rigless" in description and "activities" in description:
-        return "Other Event"
-    if re.search(r"\b(?:rig move|rig mobilisation|rig mobilization|rig demobil|de-mobilization|demobilization)\b", description):
-        return "Rig Move"
-    if re.search(r"\b(?:maintenance|recertification|re-certification|inspection)\b", description):
-        return "Rig Maintenance"
-    if re.search(r"\b(?:pre tar|post tar|tar \(|tar$)\b", description):
-        return "TAR"
-    if re.search(r"\b(?:standby|stand-by|warm stack|rig break)\b", description):
-        return "Other Event"
-    if re.search(r"(?:mzwi|water inject|\bwi\b|\bdhfc\b)", description):
-        return "Water Injector"
-    if re.search(r"(?:mzgi|gas inject|\bgi\b)", description):
-        return "Gas Injector"
-    if re.search(r"\b(?:de-complet|de-complet|coil tubing|cleanout|water shutoff|intervention|plt|glvco|uh rc|uhrc|add perf|valve replacement|workover)\b", description):
-        return "Intervention"
-    if re.search(r"\b(?:drill|top hole|deep hole|comp|completion|primary|ohgp)\b", description):
-        return "Drilling / Completion"
-    if re.match(r"^(?:[A-Z]{1,3}\d{1,3}[a-z]?)\b", activity):
-        return "Well Activity"
-    if "rigless" in branch.casefold():
-        return "Rigless Activities"
-    return "Other Event"
-
-
-def bp_platform_area(root: str) -> str:
-    if root in BP_ROOT_AREA_CODES:
-        return BP_ROOT_AREA_CODES[root]
-    clean = re.sub(r"\bPlatform\b", "", root, flags=re.IGNORECASE).strip()
-    return (clean or "BP").split(" ")[0][:24]
-
-
-def convert_bp_p10_to_socar(
-    source: object,
-    filename: str = "BP_P10.xlsx",
-    include_group_summaries: bool = False,
-) -> Tuple[pd.DataFrame, pd.DataFrame, Dict[str, int]]:
-    """Convert a BP hierarchy to exactly the NWD/SOCAR input-column format.
-
-    Default: leaf activities only, avoiding summary/child double counting.
-    Primavera P10 uses end boundary (Finish - Start = Duration), while the
-    NWD scheduler uses inclusive End_Date. Therefore Finish is reduced by
-    one calendar day for tasks with a positive duration.
-    """
-    if isinstance(source, pd.DataFrame):
-        raw = source.copy()
-    else:
-        excel = pd.ExcelFile(source)
-        preferred = None
-        raw = None
-        for sheet_name in excel.sheet_names:
-            candidate = pd.read_excel(excel, sheet_name=sheet_name, dtype=object)
-            if is_bp_p10_sheet(candidate):
-                raw = candidate
-                preferred = sheet_name
-                break
-        if raw is None:
-            raise ValueError(
-                "BP P10 sheet not found. Expected columns: Activity ID, "
-                "At Completion Duration, Start, Finish."
-            )
-    if not is_bp_p10_sheet(raw):
-        raise ValueError("This is not a BP P10 workbook (expected Primavera 4-column header).")
-
-    columns = {str(c).strip().casefold(): c for c in raw.columns}
-    activity_col = columns["activity id"]
-    duration_col = columns["at completion duration"]
-    start_col = columns["start"]
-    finish_col = columns["finish"]
-    name = Path(str(filename)).stem
-    title = re.sub(r"_schedule.*$", "", name, flags=re.IGNORECASE).replace("_", " ").strip()
-    campaign = ("BP " + title) if not title.casefold().startswith("bp") else title
-    if not campaign:
-        campaign = "BP P10"
-
-    entries: List[Dict[str, object]] = []
-    path: List[Tuple[int, str]] = []
-    for frame_index, row in raw.iterrows():
-        original = row.get(activity_col)
-        if original is None or pd.isna(original):
-            continue
-        line = str(original).replace("\u00a0", " ").expandtabs(2)
-        label = line.strip()
-        if not label:
-            continue
-        indent = len(line) - len(line.lstrip(" "))
-        while path and path[-1][0] >= indent:
-            path.pop()
-        parents = [ancestor_name for _, ancestor_name in path]
-        root = parents[0] if parents else label
-        workstream = parents[-1] if parents else ""
-        entries.append({
-            "source_row": int(frame_index) + 2,
-            "name": label,
-            "indent": indent,
-            "parents": parents,
-            "root": root,
-            "branch": workstream,
-            "duration": row.get(duration_col),
-            "start": row.get(start_col),
-            "finish": row.get(finish_col),
-        })
-        path.append((indent, label))
-
-    records: List[Dict[str, object]] = []
-    diagnostics: List[Dict[str, object]] = []
-    counts = {"Source rows": len(entries), "Summary groups excluded": 0,
-              "Invalid date rows skipped": 0, "Duration mismatches": 0,
-              "Converted activities": 0}
-    for index, activity in enumerate(entries):
-        is_summary = (
-            index + 1 < len(entries)
-            and entries[index + 1]["indent"] > activity["indent"]
-        )
-        if is_summary and not include_group_summaries:
-            counts["Summary groups excluded"] += 1
-            continue
-        start, actual_start = parse_bp_p10_date(activity["start"])
-        finish, actual_finish = parse_bp_p10_date(activity["finish"])
-        if pd.isna(start) or pd.isna(finish) or finish < start:
-            diagnostics.append({"Source_Row": activity["source_row"],
-                                "Activity": activity["name"],
-                                "Issue": "Invalid/missing start or finish date"})
-            counts["Invalid date rows skipped"] += 1
-            continue
-        # P10 schedules represent Finish as a boundary, not the last full workday.
-        inclusive_end = finish - pd.Timedelta(days=1) if finish > start else finish
-        calculated_days = (inclusive_end - start).days + 1
-        reported_duration = pd.to_numeric(activity["duration"], errors="coerce")
-        if pd.notna(reported_duration) and abs(calculated_days - float(reported_duration)) > 0.01:
-            counts["Duration mismatches"] += 1
-            diagnostics.append({"Source_Row": activity["source_row"],
-                                "Activity": activity["name"],
-                                "Issue": f"P10 duration {reported_duration:g}d vs calendar {calculated_days}d"})
-        root = str(activity["root"])
-        branch = str(activity["branch"])
-        area = bp_platform_area(root)
-        if "rigless" in activity["name"].casefold() or "rigless" in branch.casefold():
-            # Rigless workstreams can overlap legitimately; keep their lanes
-            # separate to avoid reporting false same-rig clashes.
-            label_lower = activity["name"].casefold()
-            if "simops" in label_lower:
-                resource = f"{area} Rigless - SIMOPS"
-            elif "non drilling" in label_lower:
-                resource = f"{area} Rigless - Non Drilling"
-            elif "3rd party" in label_lower:
-                resource = f"{area} Rigless - Vendor"
-            else:
-                resource = f"{area} Rigless"
-        elif "vessel" in branch.casefold():
-            resource = f"{area} Vessel"
-        else:
-            # BP P10 export has NO dedicated Rig column. Use the platform or
-            # named MODU as a resource lane; do not fabricate a rig number.
-            resource = root
-        state = "Completed" if actual_finish else "In Progress" if actual_start else "Not Started"
-        original_duration = (f"{float(reported_duration):g}" if pd.notna(reported_duration) else "")
-        context = " > ".join(activity["parents"])
-        note = (
-            f"BP P10 row {activity['source_row']}; source activity: {activity['name']}; "
-            f"hierarchy: {context or root}; BP duration: {original_duration} days; "
-            f"actual start: {'Y' if actual_start else 'N'}; "
-            f"actual finish: {'Y' if actual_finish else 'N'}. "
-            "Rig is a BP resource group (not a verified rig ID). "
-            "Reservoir is not supplied in the BP P10 source."
-        )
-        records.append({
-            "Target_ID": f"BP-{int(activity['source_row']):05d}",
-            "Well_Name": activity["name"],
-            "Reservoir": "Unspecified (BP)",
-            "Area": area,
-            "Pad": root,
-            "Rig": resource,
-            "Target_Type": bp_activity_type(activity["name"], branch),
-            "Start_Date": start,
-            "End_Date": inclusive_end,
-            "Status": state,
-            "Priority": "Medium",
-            "Progress_Pct": 100 if actual_finish else 0,
-            "Owner": "",
-            "Campaign": campaign,
-            "Color": DEFAULT_COLOR,
-            "Highlight": False,
-            "Highlight_Label": "",
-            "Document_Name": "",
-            "Document_File": "",
-            "Notes": note,
-        })
-    if not records:
-        raise ValueError("No valid scheduled BP activities were found to convert.")
-    normalized = normalize_dataframe(pd.DataFrame.from_records(records))
-    counts["Converted activities"] = len(normalized)
-    return normalized, pd.DataFrame(diagnostics, columns=["Source_Row", "Activity", "Issue"]), counts
-
 def load_schedule_file(source: object, filename: str = "") -> pd.DataFrame:
     """Load the NWD schedule from Excel or CSV."""
     suffix = Path(filename).suffix.lower() if filename else ""
@@ -641,9 +386,6 @@ def load_schedule_file(source: object, filename: str = "") -> pd.DataFrame:
         excel.sheet_names[0],
     )
     df = pd.read_excel(excel, sheet_name=preferred)
-    if is_bp_p10_sheet(df):
-        converted, _, _ = convert_bp_p10_to_socar(df, filename)
-        return converted
     return normalize_dataframe(df)
 
 
@@ -667,269 +409,6 @@ def set_master(df: pd.DataFrame, add_undo: bool = True) -> None:
     if add_undo and current is not None and df_fingerprint(current) != df_fingerprint(new_df):
         push_undo(current)
     st.session_state.schedule_df = new_df
-
-
-def current_user_identity() -> Tuple[str, str, str, str]:
-    """
-    Resolve the viewer identity from login, company proxy, or local Windows.
-
-    A centrally hosted web app cannot read a remote computer's Windows username
-    directly. Microsoft/Entra authentication or trusted proxy headers provide
-    the equivalent identity. ``getpass.getuser`` is used only for localhost,
-    where the Streamlit server is running on the viewer's own computer.
-    """
-    # 1. Native Streamlit OIDC identity (Microsoft Entra, Google, etc.).
-    try:
-        user = getattr(st, "user", None)
-        if user is not None and hasattr(user, "to_dict"):
-            values = user.to_dict()
-        elif isinstance(user, dict):
-            values = dict(user)
-        else:
-            values = {}
-        if bool(values.get("is_logged_in", False)):
-            email = str(
-                values.get("email")
-                or values.get("preferred_username")
-                or ""
-            ).strip()
-            display_name = str(
-                values.get("name")
-                or values.get("given_name")
-                or email
-                or "Authenticated user"
-            ).strip()
-            stable_claim = str(
-                values.get("oid")
-                or values.get("sub")
-                or email
-                or display_name
-            ).strip()
-            return (
-                f"auth:{stable_claim}",
-                display_name[:120],
-                email[:160],
-                "Microsoft / app login",
-            )
-    except Exception:
-        pass
-
-    # 2. Identity supplied by a trusted corporate authentication proxy.
-    try:
-        context = getattr(st, "context", None)
-        raw_headers = getattr(context, "headers", {}) if context else {}
-        headers = {
-            str(key).lower(): str(value).strip()
-            for key, value in dict(raw_headers).items()
-        }
-    except Exception:
-        headers = {}
-
-    proxy_email = next(
-        (
-            headers.get(header, "")
-            for header in [
-                "x-ms-client-principal-name",
-                "x-auth-request-email",
-                "x-forwarded-email",
-                "x-forwarded-user",
-                "remote-user",
-                "x-remote-user",
-            ]
-            if headers.get(header, "")
-        ),
-        "",
-    )
-    proxy_name = next(
-        (
-            headers.get(header, "")
-            for header in [
-                "x-ms-client-principal-name",
-                "x-auth-request-preferred-username",
-                "x-forwarded-user",
-                "remote-user",
-                "x-remote-user",
-            ]
-            if headers.get(header, "")
-        ),
-        proxy_email,
-    )
-    proxy_id = (
-        headers.get("x-ms-client-principal-id", "")
-        or headers.get("x-auth-request-user", "")
-        or proxy_email
-        or proxy_name
-    )
-    if proxy_id:
-        return (
-            f"proxy:{proxy_id}",
-            proxy_name[:120],
-            proxy_email[:160],
-            "Company login",
-        )
-
-    # 3. Local execution: here the server username is the actual PC username.
-    host_header = headers.get("host", "").strip().lower()
-    if host_header.startswith("[") and "]" in host_header:
-        host = host_header[1 : host_header.index("]")]
-    else:
-        host = host_header.rsplit(":", 1)[0] if ":" in host_header else host_header
-    if host in {"localhost", "127.0.0.1", "::1"}:
-        try:
-            windows_user = str(getpass.getuser() or "").strip()
-        except Exception:
-            windows_user = ""
-        if windows_user:
-            return (
-                f"local:{windows_user.casefold()}",
-                windows_user[:120],
-                "",
-                "Windows username",
-            )
-
-    return "", "", "", ""
-
-
-def record_user_activity(
-    session_id: str,
-    user_key: str,
-    display_name: str,
-    email: str = "",
-) -> None:
-    """Record one session heartbeat in the app server's lightweight database."""
-    now = datetime.now(timezone.utc).isoformat(timespec="seconds")
-    try:
-        SCHEDULE_STATE_DIR.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(USAGE_DB_PATH, timeout=5) as connection:
-            connection.execute(
-                """
-                CREATE TABLE IF NOT EXISTS usage_sessions (
-                    session_id TEXT PRIMARY KEY,
-                    user_key TEXT NOT NULL,
-                    display_name TEXT NOT NULL,
-                    email TEXT NOT NULL DEFAULT '',
-                    first_seen TEXT NOT NULL,
-                    last_seen TEXT NOT NULL
-                )
-                """
-            )
-            connection.execute(
-                """
-                INSERT INTO usage_sessions (
-                    session_id, user_key, display_name, email,
-                    first_seen, last_seen
-                ) VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(session_id) DO UPDATE SET
-                    user_key = excluded.user_key,
-                    display_name = excluded.display_name,
-                    email = excluded.email,
-                    last_seen = excluded.last_seen
-                """,
-                (
-                    str(session_id),
-                    str(user_key),
-                    str(display_name)[:120],
-                    str(email)[:160],
-                    now,
-                    now,
-                ),
-            )
-            connection.commit()
-    except (OSError, sqlite3.Error):
-        # Usage visibility is optional and must never interrupt the scheduler.
-        pass
-
-
-def usage_summary() -> Tuple[List[Dict[str, object]], int, int]:
-    """Return active identities, total identities and total opened sessions."""
-    if not USAGE_DB_PATH.exists():
-        return [], 0, 0
-
-    active_after = (
-        datetime.now(timezone.utc) - timedelta(seconds=ACTIVE_USER_SECONDS)
-    ).isoformat(timespec="seconds")
-    try:
-        with sqlite3.connect(USAGE_DB_PATH, timeout=5) as connection:
-            connection.row_factory = sqlite3.Row
-            rows = connection.execute(
-                """
-                SELECT
-                    user_key,
-                    MAX(display_name) AS display_name,
-                    MAX(email) AS email,
-                    MIN(first_seen) AS first_seen,
-                    MAX(last_seen) AS last_seen,
-                    COUNT(*) AS session_count
-                FROM usage_sessions
-                GROUP BY user_key
-                ORDER BY last_seen DESC
-                """
-            ).fetchall()
-            total_sessions = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM usage_sessions"
-                ).fetchone()[0]
-            )
-    except sqlite3.Error:
-        return [], 0, 0
-
-    users = [dict(row) for row in rows]
-    active_users = [
-        user for user in users if str(user.get("last_seen", "")) >= active_after
-    ]
-    return active_users, len(users), total_sessions
-
-
-@st.fragment(run_every=HEARTBEAT_SECONDS)
-def render_live_viewers(
-    user_key: str,
-    display_name: str,
-    email: str,
-    identity_source: str,
-) -> None:
-    """Refresh the presence list while this browser tab remains open."""
-    record_user_activity(
-        st.session_state.usage_session_id,
-        user_key,
-        display_name,
-        email,
-    )
-    active_users, _, _ = usage_summary()
-
-    st.metric("Viewing now", len(active_users))
-    if not active_users:
-        st.caption("No active viewers detected.")
-        return
-
-    activity_rows = []
-    for user in active_users:
-        user_display = str(user.get("display_name", "User") or "User")
-        user_email = str(user.get("email", "") or "")
-        if user_email and user_email.casefold() not in user_display.casefold():
-            user_display = f"{user_display} ({user_email})"
-        last_active = pd.to_datetime(user.get("last_seen", ""), errors="coerce")
-        activity_rows.append(
-            {
-                "Currently viewing": user_display,
-                "Last signal": (
-                    last_active.strftime("%H:%M:%S")
-                    if pd.notna(last_active)
-                    else ""
-                ),
-            }
-        )
-
-    st.dataframe(
-        pd.DataFrame(activity_rows),
-        hide_index=True,
-        use_container_width=True,
-    )
-    st.caption(
-        f"Your identity: {display_name} · {identity_source}. "
-        f"The list refreshes every {HEARTBEAT_SECONDS} seconds; a closed tab "
-        f"disappears in about {ACTIVE_USER_SECONDS} seconds."
-    )
-
 
 
 def merge_filtered_edits(
@@ -1028,7 +507,8 @@ def initialize_state() -> None:
     )
     st.session_state.setdefault("gantt_selection_token", 0)
     st.session_state.setdefault("schedule_snapshot_id", "")
-    st.session_state.setdefault("usage_session_id", uuid.uuid4().hex)
+    st.session_state.setdefault("source_input_bytes", b"")
+    st.session_state.setdefault("pdf_upload_token", 0)
 
 
 
@@ -1336,11 +816,48 @@ def create_view_settings(
     }
 
 
+def encode_embedded_file(content: bytes) -> Dict[str, str]:
+    """Embed original files in portable JSON without losing their binary content."""
+    return {
+        "encoding": "gzip+base64",
+        "data": base64.b64encode(gzip.compress(bytes(content), compresslevel=9)).decode("ascii"),
+    }
+
+
+def decode_embedded_file(payload: object) -> bytes:
+    if not isinstance(payload, dict) or payload.get("encoding") != "gzip+base64":
+        raise ValueError("Unsupported embedded file format.")
+    try:
+        return gzip.decompress(base64.b64decode(payload["data"], validate=True))
+    except (KeyError, ValueError, OSError) as exc:
+        raise ValueError("An embedded file is damaged.") from exc
+
+
+def collect_template_pdfs(folder_text: str, uploaded_files: Dict[str, bytes]) -> Dict[str, bytes]:
+    """Include ALL PDFs from configured folder, including unlinked files, and uploads."""
+    result: Dict[str, bytes] = {}
+    folder = resolve_document_directory(folder_text)
+    for path in local_pdf_files(folder):
+        try:
+            relative_name = path.relative_to(folder).as_posix()
+            content = path.read_bytes()
+            if content.startswith(b"%PDF-"):
+                result[relative_name] = content
+        except (OSError, ValueError):
+            continue
+    for name, content in uploaded_files.items():
+        if str(name).lower().endswith(".pdf") and bytes(content).startswith(b"%PDF-"):
+            result[str(name)] = bytes(content)
+    return result
+
+
 def view_template_bytes(
     settings: Dict[str, object],
     template_name: str,
     schedule_df: pd.DataFrame,
     source_file_name: str,
+    source_input_bytes: bytes,
+    pdf_files: Dict[str, bytes],
 ) -> bytes:
     """
     Create a portable JSON template containing:
@@ -1354,6 +871,8 @@ def view_template_bytes(
         "source_file_name": str(source_file_name or ""),
         "settings": settings,
         "schedule": embedded_schedule_payload(schedule_df),
+        "original_input": (encode_embedded_file(source_input_bytes) if source_input_bytes else None),
+        "pdf_files": {name: encode_embedded_file(data) for name, data in sorted(pdf_files.items())},
     }
     return json.dumps(
         payload,
@@ -1364,10 +883,10 @@ def view_template_bytes(
 
 def read_uploaded_view_template(
     uploaded_file: object,
-) -> Tuple[Dict[str, object], Optional[pd.DataFrame], str]:
-    """Read settings and the optional embedded schedule from a JSON template."""
+) -> Tuple[Dict[str, object], Optional[pd.DataFrame], str, bytes, Dict[str, bytes]]:
+    """Read schedule, original input, and PDFs from a portable JSON template."""
     if uploaded_file is None:
-        return {}, None, ""
+        return {}, None, "", b"", {}
 
     raw = uploaded_file.getvalue().decode("utf-8-sig")
     payload = json.loads(raw)
@@ -1389,7 +908,20 @@ def read_uploaded_view_template(
         or ""
     )
 
-    return settings, restored_schedule, source_file_name
+    original = payload.get("original_input")
+    original_bytes = decode_embedded_file(original) if original is not None else b""
+    raw_pdfs = payload.get("pdf_files", {})
+    if not isinstance(raw_pdfs, dict):
+        raise ValueError("The embedded PDF collection is invalid.")
+    restored_pdfs = {}
+    for name, encoded in raw_pdfs.items():
+        if not str(name).lower().endswith(".pdf"):
+            raise ValueError(f"Invalid embedded PDF filename: {name}")
+        content = decode_embedded_file(encoded)
+        if not content.startswith(b"%PDF-"):
+            raise ValueError(f"Invalid embedded PDF content: {name}")
+        restored_pdfs[str(name)] = content
+    return settings, restored_schedule, source_file_name, original_bytes, restored_pdfs
 
 
 def select_options(df: pd.DataFrame, column: str) -> List[str]:
@@ -1807,7 +1339,7 @@ def resolve_document(
     3. Partial item/event ID or well/event name filename matching.
     """
     uploaded_lookup = {
-        name.lower(): {"name": name, "bytes": content, "source": "Uploaded PDF"}
+        Path(name).name.lower(): {"name": Path(name).name, "bytes": content, "source": "Embedded PDF"}
         for name, content in uploaded_files.items()
         if str(name).lower().endswith(".pdf")
     }
@@ -2377,7 +1909,7 @@ def build_gantt(
         bargap=0.12 if gantt_type == "Compact merged lanes" else 0.24,
         hoverlabel={"align": "left", "font": {"size": 13}},
         clickmode="event+select",
-        selectionrevision="nwd-v1.7.1",
+        selectionrevision="nwd-Updated",
         margin={"l": 20, "r": 25, "t": 88, "b": 95},
         uniformtext={"mode": "hide", "minsize": 8},
         xaxis={
@@ -2611,40 +2143,6 @@ with status_col:
 with st.sidebar:
     st.header("Data & Controls")
 
-    with st.expander("👥 Who is viewing now?", expanded=False):
-        (
-            current_user_key,
-            current_user_name,
-            current_user_email,
-            identity_source,
-        ) = current_user_identity()
-
-        if not current_user_key:
-            manual_name = st.text_input(
-                "Your display name",
-                key="usage_manual_name",
-                placeholder="Company login was not detected",
-                help=(
-                    "A web browser does not expose the remote Windows username. "
-                    "Enter a name only when Microsoft/company login is unavailable."
-                ),
-            ).strip()
-            current_user_name = manual_name or "Unidentified viewer"
-            current_user_email = ""
-            current_user_key = (
-                f"manual:{manual_name.casefold()}"
-                if manual_name
-                else f"anonymous:{st.session_state.usage_session_id}"
-            )
-            identity_source = "Manual name" if manual_name else "Anonymous session"
-
-        render_live_viewers(
-            current_user_key,
-            current_user_name,
-            current_user_email,
-            identity_source,
-        )
-
     uploaded = st.file_uploader(
         "Upload schedule Excel or CSV",
         type=["xlsx", "xls", "xlsm", "csv"],
@@ -2662,6 +2160,7 @@ with st.sidebar:
     ):
         try:
             loaded = load_schedule_file(uploaded, uploaded.name)
+            st.session_state.source_input_bytes = uploaded.getvalue()
             set_master(loaded, add_undo=True)
             st.session_state.source_name = uploaded.name
             st.session_state.source_file_name = uploaded.name
@@ -2680,6 +2179,9 @@ with st.sidebar:
         set_master(create_empty_dataframe(), add_undo=True)
         st.session_state.source_name = "Empty schedule"
         st.session_state.source_file_name = ""
+        st.session_state.source_input_bytes = b""
+        st.session_state.uploaded_document_files = {}
+        st.session_state.pdf_upload_token += 1
         st.session_state.schedule_snapshot_id = ""
         st.session_state.selected_document_item_id = ""
         st.session_state.filter_reset_token += 1
@@ -2707,90 +2209,14 @@ with st.sidebar:
         help="Downloads the complete current master schedule after all applied edits.",
     )
 
-    with st.expander("🔄 BP → SOCAR Converter (P10)", expanded=False):
-        st.caption(
-            "Upload a BP P10 Primavera Excel export. Group headers are excluded; "
-            "scheduled activities are converted into the normal SOCAR/NWD format."
+    if st.session_state.get("source_input_bytes"):
+        st.download_button(
+            "⬇ Download original input file",
+            data=st.session_state.source_input_bytes,
+            file_name=st.session_state.get("source_file_name", "original_input.csv") or "original_input.csv",
+            use_container_width=True,
+            key="download_original_input",
         )
-        bp_uploaded = st.file_uploader(
-            "BP P10 Excel file",
-            type=["xlsx", "xlsm", "xls"],
-            key="bp_p10_upload",
-            help="Example: P10_July 2026_schedule_29.06.2026.xlsx",
-        )
-        bp_include_summaries = st.checkbox(
-            "Include summary groups as separate activities",
-            value=False,
-            key="bp_p10_include_summaries",
-            help="Normally leave off to prevent double counting in the Gantt.",
-        )
-        if bp_uploaded is not None:
-            try:
-                bp_converted, bp_warnings, bp_stats = convert_bp_p10_to_socar(
-                    io.BytesIO(bp_uploaded.getvalue()),
-                    filename=bp_uploaded.name,
-                    include_group_summaries=bp_include_summaries,
-                )
-                st.success(f"Ready: {len(bp_converted)} schedule activities")
-                st.caption(
-                    f"Source activities: {bp_stats['Source rows']} | "
-                    f"Summary groups excluded: {bp_stats['Summary groups excluded']} | "
-                    f"Invalid dates: {bp_stats['Invalid date rows skipped']} | "
-                    f"Duration checks: {bp_stats['Duration mismatches']} mismatches"
-                )
-                st.dataframe(
-                    bp_converted[["Well_Name", "Area", "Rig", "Target_Type", "Start_Date", "End_Date", "Status"]].head(12),
-                    use_container_width=True,
-                    hide_index=True,
-                )
-                if not bp_warnings.empty:
-                    with st.expander(f"Conversion QC ({len(bp_warnings)} observations)"):
-                        st.dataframe(bp_warnings, use_container_width=True, hide_index=True)
-                st.caption(
-                    "BP dates: the 'A' suffix indicates actual dates. "
-                    "BP Finish is treated as an exclusive boundary (adjusted by one day for SOCAR). "
-                    "BP has no explicit reservoir or rig number, so these are not invented."
-                )
-                bp_name = safe_filename_stem(bp_uploaded.name) + "_SOCAR.csv"
-                col_bp_download, col_bp_apply = st.columns(2)
-                col_bp_download.download_button(
-                    "⬇ Download SOCAR CSV",
-                    data=dataframe_to_csv_bytes(bp_converted),
-                    file_name=bp_name,
-                    mime="text/csv",
-                    use_container_width=True,
-                    key="bp_p10_csv_download",
-                )
-                if col_bp_apply.button(
-                    "✅ Apply to Scheduler",
-                    use_container_width=True,
-                    type="primary",
-                    key="bp_p10_apply",
-                ):
-                    set_master(bp_converted, add_undo=True)
-                    st.session_state.source_name = f"{bp_uploaded.name} → SOCAR"
-                    st.session_state.source_file_name = bp_name
-                    st.session_state.schedule_snapshot_id = save_schedule_snapshot(
-                        bp_converted, bp_name
-                    )
-                    st.session_state.selected_document_item_id = ""
-                    # Only clear data-specific filters; keep user's chart choices.
-                    revised_view = read_persisted_view_settings()
-                    for filter_name in (
-                        "search", "reservoirs", "areas", "rigs", "statuses",
-                        "priorities", "target_types", "campaigns", "owners",
-                        "date_window", "include_cancelled",
-                    ):
-                        revised_view.pop(filter_name, None)
-                    revised_view["source_file_name"] = bp_name
-                    revised_view["schedule_snapshot_id"] = st.session_state.schedule_snapshot_id
-                    write_persisted_view_settings(revised_view)
-                    st.session_state.filter_reset_token += 1
-                    st.session_state.pop("visible_columns_widget", None)
-                    st.rerun()
-            except Exception as exc:
-                st.error(f"BP P10 conversion failed: {type(exc).__name__}: {exc}")
-
     with st.expander("Linked PDF settings", expanded=False):
         document_folder_text = st.text_input(
             "Document PDF folder",
@@ -2808,19 +2234,19 @@ with st.sidebar:
         )
 
         uploaded_documents = st.file_uploader(
-            "Upload linked PDFs for this session",
+            "Upload linked PDFs (included when saving a JSON template)",
             type=["pdf"],
             accept_multiple_files=True,
+            key=f"pdf_upload_{st.session_state.pdf_upload_token}",
             help=(
-                "Useful on Streamlit Cloud. Uploaded PDFs remain available only "
-                "for the current app session."
+                "Uploaded PDFs are embedded in the downloaded JSON template."
             ),
         )
         for pdf_file in uploaded_documents:
             st.session_state.uploaded_document_files[pdf_file.name] = pdf_file.getvalue()
 
         st.caption(
-            f"Session PDFs: {len(st.session_state.uploaded_document_files)} • "
+            f"Available embedded PDFs: {len(st.session_state.uploaded_document_files)} • "
             f"Folder: {resolve_document_directory(document_folder_text)}"
         )
 
@@ -2830,6 +2256,7 @@ with st.sidebar:
             disabled=not st.session_state.uploaded_document_files,
         ):
             st.session_state.uploaded_document_files = {}
+            st.session_state.pdf_upload_token += 1
             st.rerun()
 
     st.divider()
@@ -3235,9 +2662,9 @@ with st.sidebar:
     st.divider()
     with st.expander("Save / load view template", expanded=False):
         st.caption(
-            "Filters and chart settings are saved in the page URL. The JSON "
-            "template also contains the complete current schedule, so loading it "
-            "restores both the CSV data and the view."
+            "The portable JSON contains the current schedule, original uploaded input "
+            "file, every PDF in the configured folder and uploaded PDFs, plus "
+            "filters and chart settings. Loading it restores all embedded files."
         )
 
         template_name = st.text_input(
@@ -3258,6 +2685,11 @@ with st.sidebar:
                 template_name,
                 master_df,
                 st.session_state.get("source_file_name", ""),
+                st.session_state.get("source_input_bytes", b""),
+                collect_template_pdfs(
+                    document_folder_text,
+                    st.session_state.uploaded_document_files,
+                ),
             ),
             file_name=f"{safe_template_name}.json",
             mime="application/json",
@@ -3282,10 +2714,15 @@ with st.sidebar:
                     loaded_settings,
                     restored_schedule,
                     restored_source_file_name,
+                    restored_input_bytes,
+                    restored_pdfs,
                 ) = read_uploaded_view_template(
                     uploaded_view_template
                 )
 
+                st.session_state.source_input_bytes = restored_input_bytes
+                st.session_state.uploaded_document_files = restored_pdfs
+                st.session_state.pdf_upload_token += 1
                 if restored_schedule is not None:
                     set_master(restored_schedule, add_undo=True)
                     st.session_state.source_file_name = (
@@ -3625,7 +3062,7 @@ with tab_edit:
                 visible_editor_columns,
             )
             set_master(updated, add_undo=True)
-            st.session_state.source_name = "Edited in NWD Scheduler v1.7.1"
+            st.session_state.source_name = "Edited in NWD Scheduler Updated"
             st.success("Edits applied to the complete master schedule.")
             st.rerun()
         except Exception as exc:
@@ -3655,7 +3092,7 @@ with tab_edit:
         "⬇ CSV package",
         data=current_export,
         file_name=(
-            f"NWD_Scheduler_v1.7.1_"
+            f"NWD_Scheduler_Updated_"
             f"{datetime.now():%Y%m%d_%H%M}.zip"
         ),
         mime="application/zip",
@@ -3891,7 +3328,7 @@ with tab_summary:
 with tab_help:
     st.markdown(
         """
-        ### NWD Scheduler v1.7.1 workflow
+        ### NWD Scheduler Updated workflow
         1. The application opens with an **empty schedule**.
         2. Upload an Excel/CSV schedule or add items manually.
         3. Choose visible columns under **Table & tooltip columns**. Hidden table
@@ -3913,17 +3350,6 @@ with tab_help:
         10. Use **Reset defaults** to clear filters and chart settings while keeping
             the current schedule loaded.
 
-        ### BP → SOCAR P10 converter
-        Open **BP → SOCAR Converter (P10)** in the sidebar, upload the BP P10
-        Excel workbook, review the preview and conversion QC, then select
-        **Download SOCAR CSV** or **Apply to Scheduler**. Apply replaces the
-        current master schedule (Undo is available) and refreshes the Gantt.
-        The normal schedule uploader also recognizes this BP four-column format.
-        The converted file uses the existing SOCAR/NWD CSV column format.
-        BP schedule finish boundaries are converted to inclusive end dates.
-        Hierarchical summary rows are excluded by default; rigless leaf rows
-        remain included. Unprovided reservoir and rig IDs are never guessed.
-
         ### Linked-document filename matching
         The most reliable method is to populate `Document_File`, for example
         `R-1501_SoR.pdf`, and enter the preferred display label in `Document_Name`.
@@ -3936,14 +3362,6 @@ with tab_help:
         mode, the legend groups the visible item types by the colors actually used.
         Use the visual color picker below the editable table for one item, or use
         **Bulk Actions** for several items; typing hex codes is not required.
-
-        ### Who is viewing now?
-        The presence panel shows only viewers whose browser tab is currently active.
-        It sends a heartbeat every 20 seconds and removes a closed tab after about one
-        minute. Identity is detected from Streamlit/Microsoft login first, then trusted
-        corporate proxy headers. When the app runs locally, it can use the Windows
-        username. A centrally hosted browser app cannot directly read the remote PC's
-        Windows username, so a manual display-name fallback remains available.
 
         ### PDF preview requirement
         Use `streamlit[pdf]` in `requirements.txt`. The app uses Streamlit's native
@@ -3968,4 +3386,4 @@ with tab_help:
     )
 
 st.divider()
-st.caption("NWD Scheduler v1.8 • BP P10 Converter • Live viewers • Reliable PDF preview • Zoom-aware tooltips • Color legend")
+st.caption("NWD Scheduler • Portable JSON schedule and PDFs • Reliable PDF preview • Zoom-aware tooltips • Color legend")
